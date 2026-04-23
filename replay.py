@@ -12,6 +12,7 @@ Behavior:
 No other files are written.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import string
@@ -96,13 +97,17 @@ def extract_model_text(resp_json: dict) -> str:
 def main():
     p = argparse.ArgumentParser(description="Replay requests with per-request seed and scoring")
     p.add_argument("--body", default="post_body.bin", help="extracted POST body file")
-    p.add_argument("--url", default="http://pascal08:30000/v1/chat/completions", help="target URL")
+    p.add_argument("--url", default="http://127.0.0.1:30000/v1/chat/completions", help="target URL")
+    p.add_argument("--model", default=None, help="model name")
     p.add_argument("--auth", default=None, help="Authorization header value (optional)")
     p.add_argument("-n", "--count", type=int, default=1, help="number of times to replay")
     p.add_argument("--timeout", type=int, default=120, help="request timeout seconds")
     p.add_argument("--outdir", default="output", help="directory to write output files")
+    p.add_argument("--parallel", "-p", type=int, default=1, help="number of concurrent requests")
     p.add_argument("--ground", default="2 4", help="ground-truth string to compare against (strip both)")
     args = p.parse_args()
+    if args.parallel is None or args.parallel < 1:
+        args.parallel = 1
 
     if not os.path.exists(args.body):
         print("body file not found:", args.body, file=sys.stderr)
@@ -110,7 +115,7 @@ def main():
 
     headers = {"Content-Type": "application/json"}
     if args.auth:
-        headers["Authorization"] = args.auth
+        headers["Authorization"] = f"Bearer {args.auth}"
 
     # Load JSON payload if possible
     json_payload = load_json_from_file(args.body)
@@ -120,14 +125,13 @@ def main():
 
     os.makedirs(args.outdir, exist_ok=True)
 
-    total_score = 0
-    # iterate with progress bar
-    for i in tqdm(range(1, args.count + 1), desc="Requests", unit="req"):
-        # prepare request payload for this iteration
+    def process_request(i):
         resp = None
         try:
             if json_payload is not None:
                 payload = copy.deepcopy(json_payload)
+                if args.model:
+                    payload["model"] = args.model
                 # set seed and disable streaming for reproducibility
                 try:
                     payload["seed"] = i
@@ -135,6 +139,7 @@ def main():
                     pass
                 try:
                     payload["stream"] = False
+                    payload.pop("stream_options")
                 except Exception:
                     pass
                 try:
@@ -189,7 +194,20 @@ REQUEST_ERROR
 ===
 0
 """)
-            continue
+            return i, 0
+        except Exception as e:
+            print(f"Request #{i} processing failed:", e, file=sys.stderr)
+            outpath = os.path.join(args.outdir, f"{i}.txt")
+            try:
+                with open(outpath, "w", encoding="utf-8") as f:
+                    f.write("""
+REQUEST_ERROR
+===
+0
+""")
+            except Exception:
+                pass
+            return i, 0
 
         # parse response
         model_out = ""
@@ -205,7 +223,6 @@ REQUEST_ERROR
         actual = (model_out or "").strip()
         expected = (args.ground or "").strip()
         score = 1 if actual == expected else 0
-        total_score += score
 
         outpath = os.path.join(args.outdir, f"{i}.txt")
         try:
@@ -219,6 +236,19 @@ REQUEST_ERROR
             print(f"Wrote {outpath} (status {resp.status_code}, score={score})")
         except Exception as e:
             print(f"Failed to write {outpath}:", e, file=sys.stderr)
+        return i, score
+
+    total_score = 0
+    if args.parallel <= 1:
+        for i in tqdm(range(1, args.count + 1), desc="Requests", unit="req"):
+            _, score = process_request(i)
+            total_score += score
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as executor:
+            futures = {executor.submit(process_request, i): i for i in range(1, args.count + 1)}
+            for future in tqdm(concurrent.futures.as_completed(futures), total=args.count, desc="Requests", unit="req"):
+                _, score = future.result()
+                total_score += score
 
     # summary
     summary = f"{total_score}/{args.count}"
